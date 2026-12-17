@@ -11,7 +11,7 @@ A ground-up CUDA implementation of softmax and scaled dot-product attention, opt
 | `attention_baseline.cu` | Full attention: QK^T → softmax → V, step-by-step profiled |
 | `attention_flash.cu` | Flash Attention-style tiled kernel with online softmax |
 | `flash_attention_backward.cu` | Flash Attention forward + full backward pass in raw CUDA |
-| `verify_gradients.py` | Verifies CUDA gradients against PyTorch autograd |
+| `verify_gradients.py` | Runs the CUDA binary's CPU-reference gradient check; also computes PyTorch autograd gradients, but does not compare the two yet |
 
 ## Benchmark Results
 
@@ -39,18 +39,24 @@ At SEQ_LEN=4096, the S matrix alone would be **64 MB per head**.
 
 ### Flash Attention vs Baseline — Scaling Results (d_k=64, NVIDIA T4)
 
-| SEQ_LEN | Baseline Time | Flash Time | Baseline HBM | Flash HBM | HBM Reduction |
-|---------|--------------|------------|--------------|-----------|---------------|
-| 1024 | 0.577 ms | 2.317 ms | 17.00 MB | 0.75 MB | **22.67×** |
-| 2048 | 1.692 ms | 6.578 ms | 66.00 MB | 1.50 MB | **44.00×** |
-| 4096 | 6.667 ms | 21.745 ms | 260.00 MB | 3.00 MB | **86.67×** |
+| SEQ_LEN | Flash Time | Baseline Time | Flash slowdown | N×N storage (S + P): Flash | N×N storage: Baseline | Requested bytes: Flash | Requested bytes: Baseline | Bytes ratio |
+|---------|------------|---------------|------|------|------|------|------|------|
+| 1024 | 2.542 ms | 0.438 ms | 5.8× | 0 MB | 8 MB | 32.5 MB | 84.3 MB | 2.59× |
+| 2048 | 6.258 ms | 1.769 ms | 3.5× | 0 MB | 32 MB | 129.0 MB | 336.5 MB | 2.61× |
+| 4096 | 22.500 ms | 7.154 ms | 3.1× | 0 MB | 128 MB | 514.0 MB | 1345.0 MB | 2.62× |
 
-Flash Attention's HBM traffic reduction scales as O(N) while the baseline scales as O(N²).
-At SEQ_LEN=4096, the baseline requires 260MB of HBM traffic per forward pass vs 3MB for Flash — an **86.67× reduction**.
+Both versions pass the correctness check against the CPU reference at all three lengths (max diff under 1.5e-07).
 
-The Flash kernel is slower in wall-clock time on a T4 at these sequence lengths because the implementation is not yet tiled in the inner loops — each thread does O(N·d) sequential work with no shared memory reuse across iterations. A production implementation (FlashAttention-2) adds tiling to the backward kernels to recover the wall-clock speedup. The memory traffic reduction is real and independent of this optimization: Flash genuinely never writes the S or P matrices to DRAM at any sequence length.
+**Correction.** Earlier versions of this table had two errors:
 
-At SEQ_LEN=4096, the baseline S matrix alone is **64MB per head**. For a 32-head model that is 2GB just for attention scores — before weights, activations, or gradients. Flash Attention reduces this to O(N·d), which is what makes long-context models practical.
+- **Baseline times were invalid.** The baseline softmax only processed the first 512 columns of each row, so it did too little work at these lengths, and its output was never checked. The softmax now covers the full row and the baseline is checked against the CPU reference. All times above were re-measured after the fix.
+- **The "86.67× HBM reduction" was wrong.** It counted K and V as read once, but every one of the N/16 blocks reads all of K and V.
+
+"Requested bytes" counts every global load and store the kernels issue, before caches. It is calculated, not profiled. Actual DRAM traffic can be much lower for both versions because L2 absorbs repeated reads, and has not been measured yet.
+
+What Flash Attention does guarantee here is storage: it never writes the S or P matrices to global memory at any sequence length. At SEQ_LEN=4096, S alone is **64MB per head**. For a 32-head model that is 2GB just for attention scores, before weights, activations, or gradients. Flash Attention needs only O(N·d), which is what makes long-context models practical.
+
+The Flash kernel is slower than the baseline in wall-clock time at every length tested, 3.1× at SEQ_LEN=4096. The cause has not been profiled. Likely contributors are the per-tile row max and row sum, which one thread per row computes in a serial loop, and the repeated K and V loads in every block.
 
 ### Flash Attention Backward — Gradient Verification (SEQ_LEN=256, d=64)
 
@@ -159,6 +165,8 @@ nvcc -O2 -o softmax_naive      softmax_naive.cu      && ./softmax_naive
 nvcc -O2 -o softmax_optimized  softmax_optimized.cu  && ./softmax_optimized
 nvcc -O2 -o attention_baseline attention_baseline.cu  && ./attention_baseline
 nvcc -O2 -o attention_flash    attention_flash.cu     && ./attention_flash
+nvcc -O2 -DSEQ_LEN=2048 -o attention_flash attention_flash.cu && ./attention_flash
+nvcc -O2 -DSEQ_LEN=4096 -o attention_flash attention_flash.cu && ./attention_flash
 nvcc -O2 -o flash_backward_bin flash_attention_backward.cu && ./flash_backward_bin
 ```
 
